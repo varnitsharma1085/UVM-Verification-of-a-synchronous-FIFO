@@ -17,41 +17,49 @@ module sync_fifo_sva #(
     input logic [LEVEL_WIDTH-1:0] level
 );
 
+  // Acceptance is evaluated from the FIFO state sampled before the active
+  // edge, matching the DUT's combinational acceptance equations.
   logic wr_accept;
   logic rd_accept;
 
   assign rd_accept = rd_en && !empty;
-  // At full, a write is accepted only when a simultaneous read frees a slot.
   assign wr_accept = wr_en && (!full || rd_accept);
 
   default clocking cb @(posedge clk);
   endclocking
   default disable iff (!rst_n);
 
-  ap_flags_exclusive:
+  // ------------------------------------------------------------------------
+  // Safety assertions
+  // ------------------------------------------------------------------------
+
+  ap_full_empty_exclusive:
     assert property (!(full && empty))
-      else $error("FIFO cannot be full and empty simultaneously");
+      else $error("FIFO asserted FULL and EMPTY simultaneously");
 
   ap_level_in_range:
     assert property (level <= LEVEL_WIDTH'(DEPTH))
-      else $error("FIFO level exceeded DEPTH");
+      else $error("FIFO occupancy exceeded DEPTH");
 
-  ap_empty_level:
-    assert property (empty |-> level == '0)
-      else $error("empty asserted with non-zero level");
+  ap_empty_level_consistent:
+    assert property (empty == (level == 0))
+      else $error("EMPTY flag inconsistent with occupancy");
 
-  ap_full_level:
-    assert property (full |-> level == LEVEL_WIDTH'(DEPTH))
-      else $error("full asserted before the FIFO reached DEPTH");
+  ap_full_level_consistent:
+    assert property (full == (level == LEVEL_WIDTH'(DEPTH)))
+      else $error("FULL flag inconsistent with occupancy");
 
+  // A read requested while empty must not produce a valid read response.
   ap_underflow_blocked:
     assert property ((empty && rd_en) |=> !rd_valid)
-      else $error("Read completed while FIFO was empty");
+      else $error("Read was accepted while FIFO was empty");
 
+  // A write requested while full without a simultaneous accepted read must
+  // leave occupancy and FULL status unchanged.
   ap_overflow_blocked:
     assert property ((full && wr_en && !rd_en) |=>
                      (full && level == LEVEL_WIDTH'(DEPTH)))
-      else $error("Write while full without a read changed FIFO occupancy");
+      else $error("Write while FULL changed FIFO occupancy");
 
   ap_accepted_write_data_known:
     assert property (wr_accept |-> !$isunknown(wr_data))
@@ -61,13 +69,23 @@ module sync_fifo_sva #(
     assert property (rd_valid |-> !$isunknown(rd_data))
       else $error("Valid read data contains X/Z");
 
-  // The occupancy transition checks the externally visible effect of every
-  // accepted operation. This also catches pointer accounting errors across
-  // wraparound without coupling the checker to DUT-internal pointer names.
+  // rd_valid is registered by the DUT and must reflect the previous cycle's
+  // accepted read request.
+  ap_read_valid_latency:
+    assert property (1'b1 |=> (rd_valid == $past(rd_accept)))
+      else $error("rd_valid does not match the previous accepted read");
+
+  // Check the externally visible occupancy transition. This is independent
+  // of the DUT's internal pointers and also checks pointer wraparound effects.
   ap_level_tracks_acceptance:
     assert property (1'b1 |=>
-      int'(level) == (int'($past(level)) + int'($past(wr_accept)) - int'($past(rd_accept))))
-      else $error("FIFO occupancy did not match accepted read/write operations");
+      int'(level) == (int'($past(level)) + int'($past(wr_accept)) -
+                      int'($past(rd_accept))))
+      else $error("FIFO occupancy does not match accepted operations");
+
+  // ------------------------------------------------------------------------
+  // Assertion-based functional coverage (pre-edge request/state sampling)
+  // ------------------------------------------------------------------------
 
   cp_full_simultaneous_read_write:
     cover property (full && wr_en && rd_en);
@@ -88,7 +106,7 @@ module sync_fifo_sva #(
     cover property (full && wr_en && !rd_en);
 
   cp_underflow_attempt:
-    cover property (empty && rd_en && !wr_en);
+    cover property (empty && rd_en);
 
   cp_normal_write:
     cover property (wr_accept && !rd_en);
@@ -96,10 +114,11 @@ module sync_fifo_sva #(
   cp_normal_read:
     cover property (rd_accept && !wr_en);
 
+  // Explicitly override the module-level disable iff so reset can be covered.
   cp_reset_asserted:
-    cover property (!rst_n);
+    cover property (@(posedge clk) disable iff (1'b0) !rst_n);
 
   cp_reset_release:
-    cover property ($rose(rst_n));
+    cover property (@(posedge clk) disable iff (1'b0) (!rst_n ##1 rst_n));
 
 endmodule
