@@ -75,10 +75,31 @@ module sync_fifo_sva #(
   cp_empty_simultaneous_read_write:
     cover property (empty && wr_en && rd_en);
 
+  cp_partial_simultaneous_read_write:
+    cover property (!full && !empty && wr_en && rd_en);
+
   cp_consecutive_depth_writes:
     cover property (wr_accept[*DEPTH]);
 
   cp_consecutive_depth_reads:
     cover property (rd_accept[*DEPTH]);
+
+  cp_overflow_attempt:
+    cover property (full && wr_en && !rd_en);
+
+  cp_underflow_attempt:
+    cover property (empty && rd_en && !wr_en);
+
+  cp_normal_write:
+    cover property (wr_accept && !rd_en);
+
+  cp_normal_read:
+    cover property (rd_accept && !wr_en);
+
+  cp_reset_asserted:
+    cover property (!rst_n);
+
+  cp_reset_release:
+    cover property ($rose(rst_n));
 
 endmodule
