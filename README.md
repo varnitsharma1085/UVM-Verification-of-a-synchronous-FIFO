@@ -96,6 +96,4 @@ The coverage percentage applies only to the covergroup and bins defined in this 
 - A clean scoreboard result does not prove all possible FIFO behaviors.
 - A deliberate fault-injection test and additional randomized seeds would provide stronger evidence of checker effectiveness and robustness.
 
-## License
 
-Add a license file if you intend to distribute this project under a specific open-source license.
