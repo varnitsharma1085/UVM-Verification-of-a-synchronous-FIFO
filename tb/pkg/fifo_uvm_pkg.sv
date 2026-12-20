@@ -23,6 +23,12 @@ package fifo_uvm_pkg;
     bit                           wr_accepted;
     bit                           rd_accepted;
 
+    // State immediately before the active clock edge. The monitor also
+    // records full/empty/level after the DUT updates.
+    bit                           pre_full;
+    bit                           pre_empty;
+    int unsigned                  pre_level;
+
     constraint c_activity {
       {wr_en, rd_en} dist {
         2'b00 := 1,
@@ -43,6 +49,9 @@ package fifo_uvm_pkg;
       `uvm_field_int(level,        UVM_DEC)
       `uvm_field_int(wr_accepted,  UVM_DEFAULT)
       `uvm_field_int(rd_accepted,  UVM_DEFAULT)
+      `uvm_field_int(pre_full,     UVM_DEFAULT)
+      `uvm_field_int(pre_empty,    UVM_DEFAULT)
+      `uvm_field_int(pre_level,    UVM_DEC)
     `uvm_object_utils_end
 
     function new(string name = "fifo_item");
@@ -135,6 +144,9 @@ package fifo_uvm_pkg;
         tr.wr_en   = pre_wr_en;
         tr.rd_en   = pre_rd_en;
         tr.wr_data = vif.wr_data;
+        tr.pre_full  = pre_full;
+        tr.pre_empty = pre_empty;
+        tr.pre_level = vif.level;
         tr.rd_accepted = pre_rd_en && !pre_empty;
         tr.wr_accepted = pre_wr_en && (!pre_full || tr.rd_accepted);
 
@@ -181,118 +193,231 @@ package fifo_uvm_pkg;
   endclass
 
   // --------------------------------------------------------------------------
-  // Self-checking scoreboard
+  // Self-checking reference-model scoreboard
   // --------------------------------------------------------------------------
   class fifo_scoreboard extends uvm_scoreboard;
     `uvm_component_utils(fifo_scoreboard)
     uvm_analysis_imp #(fifo_item, fifo_scoreboard) analysis_export;
     bit [DATA_WIDTH-1:0] model_q[$];
+
     int unsigned writes;
     int unsigned reads;
     int unsigned rejected_writes;
     int unsigned rejected_reads;
+    int unsigned mismatches;
 
     function new(string name, uvm_component parent);
       super.new(name, parent);
       analysis_export = new("analysis_export", this);
     endfunction
 
+    function void report_error(string id, string msg);
+      mismatches++;
+      `uvm_error(id, msg)
+    endfunction
+
     function void write(fifo_item tr);
       bit [DATA_WIDTH-1:0] expected;
 
-      // Read first. In a full simultaneous read/write, the DUT returns the
-      // old head and then stores the new word in the freed location.
+      // Check pre-edge occupancy before applying this cycle's operations.
+      if (model_q.size() != tr.pre_level)
+        report_error("PRE_LEVEL", $sformatf("Reference pre-level=%0d, DUT pre-level=%0d",
+                                            model_q.size(), tr.pre_level));
+
+      // Read first: simultaneous read/write at FULL returns the old head,
+      // then appends the newly accepted write at the tail.
       if (tr.rd_accepted) begin
         if (model_q.size() == 0) begin
-          `uvm_error("MODEL_UDF", "DUT accepted a read while reference queue was empty")
+          report_error("MODEL_UDF", "DUT accepted a read while reference queue was empty");
         end else begin
           expected = model_q.pop_front();
           reads++;
           if (!tr.rd_valid)
-            `uvm_error("RD_VALID", "Accepted read did not assert rd_valid")
+            report_error("RD_VALID", "Accepted read did not assert rd_valid");
           else if (tr.rd_data !== expected)
-            `uvm_error("DATA", $sformatf("Expected 0x%0h, received 0x%0h", expected, tr.rd_data))
+            report_error("DATA", $sformatf("Expected 0x%0h, received 0x%0h", expected, tr.rd_data));
         end
       end else begin
-        rejected_reads += tr.rd_en;
+        if (tr.rd_en) rejected_reads++;
         if (tr.rd_valid)
-          `uvm_error("SPURIOUS", "rd_valid asserted without an accepted read")
+          report_error("SPURIOUS", "rd_valid asserted without an accepted read");
       end
 
       if (tr.wr_accepted) begin
-        model_q.push_back(tr.wr_data);
-        writes++;
-      end else begin
-        rejected_writes += tr.wr_en;
+        if (model_q.size() >= DEPTH)
+          report_error("MODEL_OFL", "Reference queue overflow before accepted write");
+        else begin
+          model_q.push_back(tr.wr_data);
+          writes++;
+        end
+      end else if (tr.wr_en) begin
+        rejected_writes++;
       end
 
+      // Compare post-edge state against the updated reference model.
       if (model_q.size() != tr.level)
-        `uvm_error("LEVEL", $sformatf("Model level %0d differs from DUT level %0d",
-                                      model_q.size(), tr.level))
+        report_error("LEVEL", $sformatf("Reference level=%0d, DUT level=%0d",
+                                        model_q.size(), tr.level));
       if (tr.level > DEPTH)
-        `uvm_error("LEVEL_RANGE", $sformatf("DUT level %0d exceeds FIFO depth %0d", tr.level, DEPTH))
+        report_error("LEVEL_RANGE", $sformatf("DUT level %0d exceeds depth %0d", tr.level, DEPTH));
+      if (tr.empty !== (tr.level == 0))
+        report_error("EMPTY_FLAG", "EMPTY flag does not agree with post-edge occupancy");
+      if (tr.full !== (tr.level == DEPTH))
+        report_error("FULL_FLAG", "FULL flag does not agree with post-edge occupancy");
     endfunction
 
     function void check_phase(uvm_phase phase);
       super.check_phase(phase);
       if (model_q.size() != 0)
-        `uvm_error("NOT_EMPTY", $sformatf("%0d expected items remained at end of test", model_q.size()))
+        report_error("NOT_EMPTY", $sformatf("%0d reference entries remain after test", model_q.size()));
       if (writes == 0 || reads == 0)
-        `uvm_error("NO_TRAFFIC", "Test did not complete both writes and reads")
+        report_error("NO_TRAFFIC", "Test did not complete both writes and reads");
     endfunction
 
     function void report_phase(uvm_phase phase);
-      `uvm_info("FIFO_SUMMARY",
-                $sformatf("Accepted writes=%0d reads=%0d; rejected writes=%0d reads=%0d; final model depth=%0d",
-                          writes, reads, rejected_writes, rejected_reads, model_q.size()), UVM_LOW)
+      super.report_phase(phase);
+      `uvm_info("FIFO_SCOREBOARD", "========== SCOREBOARD REPORT ==========", UVM_NONE)
+      `uvm_info("FIFO_SCOREBOARD", $sformatf("Accepted writes : %0d", writes), UVM_NONE)
+      `uvm_info("FIFO_SCOREBOARD", $sformatf("Accepted reads  : %0d", reads), UVM_NONE)
+      `uvm_info("FIFO_SCOREBOARD", $sformatf("Rejected writes : %0d", rejected_writes), UVM_NONE)
+      `uvm_info("FIFO_SCOREBOARD", $sformatf("Rejected reads  : %0d", rejected_reads), UVM_NONE)
+      `uvm_info("FIFO_SCOREBOARD", $sformatf("Mismatches      : %0d", mismatches), UVM_NONE)
+      `uvm_info("FIFO_SCOREBOARD", $sformatf("Final model depth: %0d", model_q.size()), UVM_NONE)
+      if (mismatches == 0 && model_q.size() == 0)
+        `uvm_info("FIFO_SCOREBOARD", "SCOREBOARD PASS", UVM_NONE)
+      else
+        `uvm_error("FIFO_SCOREBOARD", "SCOREBOARD FAIL")
+      `uvm_info("FIFO_SCOREBOARD", "======================================", UVM_NONE)
     endfunction
   endclass
 
   // --------------------------------------------------------------------------
-  // Functional coverage
+  // Functional coverage. Operations/status are sampled PRE-edge so the cross
+  // describes the state in which the request was actually presented.
+  // Occupancy-after is sampled POST-edge to measure resulting FIFO levels.
   // --------------------------------------------------------------------------
   class fifo_coverage extends uvm_subscriber #(fifo_item);
     `uvm_component_utils(fifo_coverage)
     fifo_item sample;
 
+    int unsigned total_samples;
+    int unsigned op_count[4];
+    int unsigned pre_status_count[3];
+    int unsigned post_level_count[5];
+    int unsigned accept_count[4];
+    int unsigned op_status_count[4][3];
+
     covergroup fifo_cg;
       option.per_instance = 1;
+
       cp_operation: coverpoint {sample.wr_en, sample.rd_en} {
-        bins idle  = {2'b00};
-        bins read  = {2'b01};
+        bins idle = {2'b00};
+        bins read = {2'b01};
         bins write = {2'b10};
-        bins both  = {2'b11};
+        bins simultaneous = {2'b11};
       }
-      cp_level: coverpoint sample.level {
-        bins empty = {0};
-        bins low   = {[1:DEPTH/2-1]};
-        bins half  = {DEPTH/2};
-        bins high  = {[DEPTH/2+1:DEPTH-1]};
-        bins full  = {DEPTH};
-        illegal_bins out_of_range = {[DEPTH+1:$]};
-      }
-      cp_status: coverpoint {sample.full, sample.empty} {
-        bins empty_state   = {2'b01};
+
+      cp_pre_status: coverpoint {sample.pre_full, sample.pre_empty} {
+        bins empty_state = {2'b01};
         bins partial_state = {2'b00};
-        bins full_state    = {2'b10};
+        bins full_state = {2'b10};
         illegal_bins impossible = {2'b11};
       }
-      cx_operation_status: cross cp_operation, cp_status;
+
+      cp_pre_level: coverpoint sample.pre_level {
+        bins empty = {0};
+        bins low = {[1:DEPTH/2-1]};
+        bins half = {DEPTH/2};
+        bins high = {[DEPTH/2+1:DEPTH-1]};
+        bins full = {DEPTH};
+        illegal_bins out_of_range = {[DEPTH+1:$]};
+      }
+
+      cp_post_level: coverpoint sample.level {
+        bins empty = {0};
+        bins low = {[1:DEPTH/2-1]};
+        bins half = {DEPTH/2};
+        bins high = {[DEPTH/2+1:DEPTH-1]};
+        bins full = {DEPTH};
+        illegal_bins out_of_range = {[DEPTH+1:$]};
+      }
+
+      cp_acceptance: coverpoint {sample.wr_accepted, sample.rd_accepted} {
+        bins neither = {2'b00};
+        bins read_only = {2'b01};
+        bins write_only = {2'b10};
+        bins both = {2'b11};
+      }
+
+      cx_operation_pre_status: cross cp_operation, cp_pre_status;
     endgroup
 
     function new(string name, uvm_component parent);
       super.new(name, parent);
       fifo_cg = new();
+      total_samples = 0;
+      foreach (op_count[i]) op_count[i] = 0;
+      foreach (pre_status_count[i]) pre_status_count[i] = 0;
+      foreach (post_level_count[i]) post_level_count[i] = 0;
+      foreach (accept_count[i]) accept_count[i] = 0;
+      foreach (op_status_count[i,j]) op_status_count[i][j] = 0;
     endfunction
 
     function void write(fifo_item t);
+      int op_idx;
+      int status_idx;
+      int accept_idx;
+      int level_idx;
+
       sample = t;
       fifo_cg.sample();
+      total_samples++;
+
+      case ({t.wr_en, t.rd_en})
+        2'b00: op_idx = 0;
+        2'b01: op_idx = 1;
+        2'b10: op_idx = 2;
+        default: op_idx = 3;
+      endcase
+      op_count[op_idx]++;
+
+      if (t.pre_empty) status_idx = 0;
+      else if (t.pre_full) status_idx = 2;
+      else status_idx = 1;
+      pre_status_count[status_idx]++;
+      op_status_count[op_idx][status_idx]++;
+
+      accept_idx = {t.wr_accepted, t.rd_accepted};
+      accept_count[accept_idx]++;
+
+      if (t.level == 0) level_idx = 0;
+      else if (t.level < DEPTH/2) level_idx = 1;
+      else if (t.level == DEPTH/2) level_idx = 2;
+      else if (t.level < DEPTH) level_idx = 3;
+      else level_idx = 4;
+      post_level_count[level_idx]++;
     endfunction
 
     function void report_phase(uvm_phase phase);
-      `uvm_info("FIFO_COVERAGE",
-                $sformatf("Functional coverage = %0.2f%%", fifo_cg.get_coverage()), UVM_LOW)
+      real cov_pct;
+      super.report_phase(phase);
+      cov_pct = fifo_cg.get_inst_coverage();
+
+      `uvm_info("FIFO_COVERAGE", "========== FUNCTIONAL COVERAGE REPORT ==========", UVM_NONE)
+      `uvm_info("FIFO_COVERAGE", $sformatf("Monitored transactions : %0d", total_samples), UVM_NONE)
+      `uvm_info("FIFO_COVERAGE", $sformatf("Functional coverage    : %0.2f%%", cov_pct), UVM_NONE)
+      `uvm_info("FIFO_COVERAGE", "Operation bins (request): idle/read/write/simultaneous", UVM_NONE)
+      `uvm_info("FIFO_COVERAGE", $sformatf("  %0d / %0d / %0d / %0d", op_count[0], op_count[1], op_count[2], op_count[3]), UVM_NONE)
+      `uvm_info("FIFO_COVERAGE", "Pre-edge status bins: empty/partial/full", UVM_NONE)
+      `uvm_info("FIFO_COVERAGE", $sformatf("  %0d / %0d / %0d", pre_status_count[0], pre_status_count[1], pre_status_count[2]), UVM_NONE)
+      `uvm_info("FIFO_COVERAGE", "Post-edge occupancy bins: empty/low/half/high/full", UVM_NONE)
+      `uvm_info("FIFO_COVERAGE", $sformatf("  %0d / %0d / %0d / %0d / %0d", post_level_count[0], post_level_count[1], post_level_count[2], post_level_count[3], post_level_count[4]), UVM_NONE)
+      `uvm_info("FIFO_COVERAGE", "Accepted-operation bins: neither/read-only/write-only/both", UVM_NONE)
+      `uvm_info("FIFO_COVERAGE", $sformatf("  %0d / %0d / %0d / %0d", accept_count[0], accept_count[1], accept_count[2], accept_count[3]), UVM_NONE)
+      `uvm_info("FIFO_COVERAGE", "Operation x PRE-edge status: columns empty/partial/full", UVM_NONE)
+      for (int i = 0; i < 4; i++)
+        `uvm_info("FIFO_COVERAGE", $sformatf("  operation[%0d]: %0d / %0d / %0d", i, op_status_count[i][0], op_status_count[i][1], op_status_count[i][2]), UVM_NONE)
+      `uvm_info("FIFO_COVERAGE", "=================================================", UVM_NONE)
     endfunction
   endclass
 
